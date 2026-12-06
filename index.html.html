@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0b10">
+<title>Thanos Snap Cam</title>
+<style>
+  :root { --bg:#0b0b10; --card:#171722; --line:#2a2a3a; --fg:#f1f1f5; --mute:#9a9ab0; --accent:#a855f7; --rec:#ef4444; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  body { display:flex; flex-direction:column; height:100dvh; }
+  [hidden] { display:none !important; }
+  button { font:inherit; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:14px; padding:12px 14px; cursor:pointer; }
+  button:active { transform:scale(.97); }
+  button.primary { background:var(--accent); border-color:var(--accent); font-weight:600; }
+  #start { margin:auto; max-width:420px; padding:28px 22px; text-align:center; }
+  #start h1 { margin:0 0 8px; font-size:28px; }
+  #start p { color:var(--mute); margin:8px 0 18px; }
+  #start button { width:100%; padding:16px; font-size:18px; }
+  #err { color:#fca5a5; min-height:1.4em; font-size:14px; }
+  #app { display:flex; flex-direction:column; height:100%; padding:env(safe-area-inset-top) 10px env(safe-area-inset-bottom); gap:8px; }
+  #stage { flex:1; min-height:0; display:flex; align-items:center; justify-content:center; position:relative; background:#000; border-radius:16px; overflow:hidden; margin-top:8px; }
+  #cv { max-width:100%; max-height:100%; display:block; }
+  #toast { position:absolute; left:50%; bottom:14px; transform:translateX(-50%); background:rgba(20,20,28,.92); padding:8px 14px; border-radius:10px; font-size:14px; opacity:0; transition:opacity .25s; pointer-events:none; text-align:center; max-width:90%; }
+  #meterRow { display:flex; align-items:center; gap:10px; font-size:13px; color:var(--mute); }
+  #meter { position:relative; flex:0 0 38%; height:10px; background:var(--card); border:1px solid var(--line); border-radius:6px; overflow:hidden; }
+  #lvl { height:100%; width:0; background:linear-gradient(90deg,#22c55e,#eab308); }
+  #thr { position:absolute; left:50%; top:0; bottom:0; width:2px; background:#fff; opacity:.8; }
+  #sens { flex:1; accent-color:var(--accent); }
+  #btns { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; padding-bottom:10px; }
+  #btns button { padding:12px 4px; font-size:14px; }
+  #recBtn.on { background:var(--rec); border-color:var(--rec); font-weight:600; }
+  #sheet { position:fixed; inset:0; background:rgba(0,0,0,.8); display:flex; align-items:center; justify-content:center; padding:16px; z-index:10; }
+  #sheet .box { background:var(--card); border:1px solid var(--line); border-radius:18px; padding:14px; width:100%; max-width:440px; max-height:100%; overflow:auto; }
+  #sheet video { width:100%; max-height:55dvh; border-radius:12px; background:#000; }
+  #sheet .row { display:flex; gap:8px; margin-top:10px; }
+  #sheet .row > * { flex:1; text-align:center; text-decoration:none; }
+  #sheet a.btn { display:block; color:var(--fg); background:var(--accent); border-radius:14px; padding:12px 14px; font-weight:600; }
+</style>
+</head>
+<body>
+
+<div id="start">
+  <h1>Thanos Snap Cam</h1>
+  <p>Snap your fingers (or tap Snap): you turn to dust. Snap again: you come back. Record it and share the clip.</p>
+  <button id="go" class="primary">Start camera</button>
+  <p id="err"></p>
+  <p style="font-size:13px">Runs fully on your device. Nothing is uploaded.</p>
+</div>
+
+<div id="app" hidden>
+  <div id="stage"><canvas id="cv"></canvas><div id="toast"></div></div>
+  <div id="meterRow">
+    <span>Snap level</span>
+    <div id="meter"><div id="lvl"></div><div id="thr"></div></div>
+    <input id="sens" type="range" min="0.3" max="4" step="0.1" value="1" aria-label="Snap sensitivity">
+  </div>
+  <div id="btns">
+    <button id="snapBtn" class="primary">Snap</button>
+    <button id="recBtn">Record</button>
+    <button id="flipBtn">Flip</button>
+    <button id="bgBtn">Background</button>
+  </div>
+</div>
+
+<div id="sheet" hidden>
+  <div class="box">
+    <video id="resVid" controls playsinline></video>
+    <div class="row">
+      <a id="dl" class="btn" download>Download</a>
+      <button id="shareBtn" hidden>Share</button>
+      <button id="closeBtn">Close</button>
+    </div>
+  </div>
+</div>
+
+<video id="v" playsinline muted style="position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none"></video>
+
+<script>
+(() => {
+  const CFG = { maxDim: 720, step: 3, sweepMs: 1400, durMin: 1000, durMax: 1800, plateThr: 70, fps: 30 };
+  const TOTAL = CFG.sweepMs + CFG.durMax + 100;
+  const $ = (id) => document.getElementById(id);
+  const video = $('v'), cv = $('cv');
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+
+  let W = 0, H = 0, S = 1;
+  let facing = 'user', camStream = null, micStream = null;
+  let sens = 1;
+  const state = { mode: 'LIVE', id: 0, t0: 0 };   // LIVE | DUSTING | GONE | RETURNING
+  let plate = null, plateImg = null, blackData = null, blackImg = null, outImg = null;
+  let plateReq = 0, seenPlate = 0, seenId = -1;
+  let ox, oy, rgb, delay, dur, vx, vy, ph, n = 0;
+  const ASH = [96, 86, 78];
+
+  // ---------- helpers ----------
+  function toast(msg, ms) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.style.opacity = '1';
+    clearTimeout(el._t);
+    el._t = setTimeout(() => { el.style.opacity = '0'; }, ms || 2500);
+  }
+  function snap() {
+    if (state.mode === 'LIVE') state.mode = 'DUSTING';
+    else if (state.mode === 'GONE') state.mode = 'RETURNING';
+    else return;
+    state.id++;
+    state.t0 = performance.now();
+  }
+  function advance(now) {
+    if ((state.mode === 'DUSTING' || state.mode === 'RETURNING') && now - state.t0 > TOTAL) {
+      state.mode = state.mode === 'DUSTING' ? 'GONE' : 'LIVE';
+    }
+  }
+
+  // ---------- camera ----------
+  function setupSize() {
+    const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+    const sc = Math.min(1, CFG.maxDim / Math.max(vw, vh));
+    const st = CFG.step;
+    W = Math.floor((vw * sc) / st) * st;
+    H = Math.floor((vh * sc) / st) * st;
+    cv.width = W; cv.height = H;
+    const MAXN = (W / st) * (H / st);
+    ox = new Uint16Array(MAXN); oy = new Uint16Array(MAXN);
+    rgb = new Uint8Array(MAXN * 3);
+    delay = new Float32Array(MAXN); dur = new Float32Array(MAXN);
+    vx = new Float32Array(MAXN); vy = new Float32Array(MAXN); ph = new Float32Array(MAXN);
+    blackData = new Uint8ClampedArray(W * H * 4);
+    for (let i = 3; i < blackData.length; i += 4) blackData[i] = 255;
+    blackImg = new ImageData(new Uint8ClampedArray(blackData), W, H);
+    outImg = new ImageData(new Uint8ClampedArray(blackData), W, H);
+    plate = null; plateImg = null;
+    seenPlate = plateReq; seenId = -1;
+    S = Math.max(W, H) / 720;
+  }
+
+  async function startCamera() {
+    if (camStream) camStream.getTracks().forEach((t) => t.stop());
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    video.srcObject = camStream;
+    await video.play();
+    if (!video.videoWidth) await new Promise((r) => { video.onloadedmetadata = r; });
+    setupSize();
+  }
+
+  // ---------- particles ----------
+  function gen(live) {
+    const st = CFG.step;
+    n = 0;
+    for (let y = 0; y < H; y += st) {
+      for (let x = 0; x < W; x += st) {
+        const i = (y * W + x) * 4;
+        if (plate) {
+          const d = Math.abs(live[i] - plate[i]) + Math.abs(live[i + 1] - plate[i + 1]) + Math.abs(live[i + 2] - plate[i + 2]);
+          if (d < CFG.plateThr) continue;
+        }
+        ox[n] = x; oy[n] = y;
+        rgb[n * 3] = live[i]; rgb[n * 3 + 1] = live[i + 1]; rgb[n * 3 + 2] = live[i + 2];
+        delay[n] = ((x / W) * 0.75 + Math.random() * 0.25) * CFG.sweepMs;
+        dur[n] = CFG.durMin + Math.random() * (CFG.durMax - CFG.durMin);
+        vx[n] = (40 + Math.random() * 160) * S;
+        vy[n] = -(30 + Math.random() * 200) * S;
+        ph[n] = Math.random() * 6.283;
+        n++;
+      }
+    }
+  }
+
+  function clearBlock(buf, x, y) {
+    const st = CFG.step;
+    for (let dy = 0; dy < st; dy++) {
+      for (let dx = 0; dx < st; dx++) {
+        const j = ((y + dy) * W + x + dx) * 4;
+        if (plate) { buf[j] = plate[j]; buf[j + 1] = plate[j + 1]; buf[j + 2] = plate[j + 2]; }
+        else { buf[j] = 0; buf[j + 1] = 0; buf[j + 2] = 0; }
+      }
+    }
+  }
+
+  function drawParticle(buf, i, p, r, g, b) {
+    const st = CFG.step;
+    const px = Math.round(ox[i] + vx[i] * p + Math.sin(ph[i] + p * 7) * 3 * S);
+    const py = Math.round(oy[i] + vy[i] * p + Math.cos(ph[i] + p * 5) * 2 * S);
+    if (px < 0 || py < 0 || px >= W - st || py >= H - st) return;
+    const a = 1 - p, ia = p, t = p * 0.6;
+    const cr = r * (1 - t) + ASH[0] * t, cg = g * (1 - t) + ASH[1] * t, cb = b * (1 - t) + ASH[2] * t;
+    const size = p < 0.5 ? st : p < 0.8 ? 2 : 1;
+    for (let dy = 0; dy < size; dy++) {
+      for (let dx = 0; dx < size; dx++) {
+        const j = ((py + dy) * W + px + dx) * 4;
+        buf[j] = buf[j] * ia + cr * a;
+        buf[j + 1] = buf[j + 1] * ia + cg * a;
+        buf[j + 2] = buf[j + 2] * ia + cb * a;
+      }
+    }
+  }
+
+  function drawFrame() {
+    ctx.save();
+    if (facing === 'user') { ctx.translate(W, 0); ctx.scale(-1, 1); }
+    ctx.drawImage(video, 0, 0, W, H);
+    ctx.restore();
+  }
+
+  function render(now) {
+    advance(now);
+
+    if (plateReq > 0 && seenPlate !== plateReq) {
+      drawFrame();
+      const d = ctx.getImageData(0, 0, W, H).data;
+      plate = new Uint8ClampedArray(d);
+      plateImg = new ImageData(new Uint8ClampedArray(d), W, H);
+      seenPlate = plateReq;
+    }
+
+    const mode = state.mode;
+    if (mode === 'LIVE') { drawFrame(); return; }
+    if (mode === 'GONE') { ctx.putImageData(plateImg || blackImg, 0, 0); return; }
+
+    drawFrame();
+    const img = ctx.getImageData(0, 0, W, H);
+    const live = img.data;
+    if (seenId !== state.id) { gen(live); seenId = state.id; }
+    const el = now - state.t0;
+
+    if (mode === 'DUSTING') {
+      for (let i = 0; i < n; i++) {
+        if ((el - delay[i]) / dur[i] > 0) clearBlock(live, ox[i], oy[i]);
+      }
+      for (let i = 0; i < n; i++) {
+        const q = (el - delay[i]) / dur[i];
+        if (q <= 0 || q >= 1) continue;
+        drawParticle(live, i, q, rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
+      }
+      ctx.putImageData(img, 0, 0);
+    } else { // RETURNING
+      const buf = outImg.data;
+      buf.set(plate || blackData);
+      for (let i = 0; i < n; i++) {
+        const q = (el - (CFG.sweepMs - delay[i])) / dur[i];
+        if (q <= 0) continue;
+        const p = q >= 1 ? 0 : 1 - q;
+        const k = (oy[i] * W + ox[i]) * 4;
+        drawParticle(buf, i, p, live[k], live[k + 1], live[k + 2]);
+      }
+      ctx.putImageData(outImg, 0, 0);
+    }
+  }
+
+  let last = 0;
+  function loop(t) {
+    requestAnimationFrame(loop);
+    if (!W || video.readyState < 2) return;
+    if (t - last < 1000 / CFG.fps - 2) return;
+    last = t;
+    try { render(performance.now()); } catch (e) { console.warn(e); }
+  }
+
+  // ---------- snap detector ----------
+  async function startMic() {
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      });
+    } catch (_) {
+      toast('No mic access: use the Snap button', 4000);
+      return;
+    }
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ac.createMediaStreamSource(micStream);
+    const hp = ac.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 2500;
+    const an = ac.createAnalyser();
+    an.fftSize = 512;
+    src.connect(hp);
+    hp.connect(an);
+    const buf = new Float32Array(an.fftSize);
+    if (ac.state === 'suspended') ac.resume();
+    const lvl = $('lvl');
+
+    let base = 0.002, pend = null, cooldown = 0;
+    setInterval(() => {
+      an.getFloatTimeDomainData(buf);
+      let s = 0;
+      for (let i = 0; i < buf.length; i++) s += buf[i] * buf[i];
+      const rms = Math.sqrt(s / buf.length);
+      const now = performance.now();
+      const thr = Math.max(0.025 / sens, base * 8);
+      lvl.style.width = Math.min(100, (rms / thr) * 50) + '%';
+      if (now < cooldown) return;
+      if (!pend) {
+        if (rms > thr) pend = { t: now, peak: rms };
+        else base = base * 0.99 + rms * 0.01;
+      } else {
+        pend.peak = Math.max(pend.peak, rms);
+        const dt = now - pend.t;
+        if (dt >= 25 && dt <= 150) {
+          if (rms < pend.peak * 0.3) { snap(); cooldown = now + 1500; pend = null; }
+        } else if (dt > 150) {
+          pend = null;
+        }
+      }
+    }, 8);
+  }
+
+  // ---------- recording ----------
+  let rec = null, chunks = [], recTimer = null, recStart = 0;
+  function pickMime() {
+    const c = ['video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+    if (!window.MediaRecorder) return null;
+    return c.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+  }
+  function startRec() {
+    const mime = pickMime();
+    if (mime === null) { toast('Recording not supported in this browser', 4000); return; }
+    const out = cv.captureStream(CFG.fps);
+    if (micStream) micStream.getAudioTracks().forEach((t) => out.addTrack(t));
+    rec = new MediaRecorder(out, mime ? { mimeType: mime } : undefined);
+    chunks = [];
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onstop = () => {
+      const type = (rec && rec.mimeType) || mime || 'video/webm';
+      showResult(new Blob(chunks, { type }), type);
+    };
+    rec.start(250);
+    recStart = Date.now();
+    const btn = $('recBtn');
+    btn.classList.add('on');
+    recTimer = setInterval(() => {
+      const s = Math.floor((Date.now() - recStart) / 1000);
+      btn.textContent = 'Stop ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }, 250);
+    btn.textContent = 'Stop 0:00';
+  }
+  function stopRec() {
+    if (rec && rec.state !== 'inactive') rec.stop();
+    clearInterval(recTimer);
+    const btn = $('recBtn');
+    btn.classList.remove('on');
+    btn.textContent = 'Record';
+  }
+
+  let resultUrl = null, resultFile = null;
+  function showResult(blob, type) {
+    if (resultUrl) URL.revokeObjectURL(resultUrl);
+    resultUrl = URL.createObjectURL(blob);
+    const ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const name = 'thanos-snap.' + ext;
+    $('resVid').src = resultUrl;
+    $('dl').href = resultUrl;
+    $('dl').download = name;
+    resultFile = new File([blob], name, { type: type.split(';')[0] });
+    const canShare = navigator.canShare && navigator.canShare({ files: [resultFile] });
+    $('shareBtn').hidden = !canShare;
+    $('sheet').hidden = false;
+  }
+
+  // ---------- background capture ----------
+  let capturing = false;
+  function captureBackground() {
+    if (capturing) return;
+    capturing = true;
+    let c = 5;
+    const tick = () => {
+      if (c > 0) { toast('Step out of frame... capturing in ' + c, 1100); c--; setTimeout(tick, 1000); }
+      else { plateReq++; capturing = false; toast('Background captured. Now only you turn to dust.', 3500); }
+    };
+    tick();
+  }
+
+  // ---------- wiring ----------
+  $('go').onclick = async () => {
+    $('err').textContent = '';
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      $('err').textContent = 'Camera needs HTTPS. Open the https:// GitHub Pages link.';
+      return;
+    }
+    try {
+      await startCamera();
+    } catch (e) {
+      $('err').textContent = 'Camera blocked or unavailable: ' + (e && e.name ? e.name : e);
+      return;
+    }
+    $('start').hidden = true;
+    $('app').hidden = false;
+    requestAnimationFrame(loop);
+    await startMic();
+    toast('Snap your fingers, or tap Snap', 3500);
+  };
+  $('snapBtn').onclick = snap;
+  $('bgBtn').onclick = captureBackground;
+  $('flipBtn').onclick = async () => {
+    if (rec && rec.state === 'recording') { toast('Stop recording before flipping'); return; }
+    facing = facing === 'user' ? 'environment' : 'user';
+    state.mode = 'LIVE';
+    try { await startCamera(); } catch (e) { facing = facing === 'user' ? 'environment' : 'user'; toast('Could not switch camera'); await startCamera().catch(() => {}); }
+  };
+  $('recBtn').onclick = () => { if (rec && rec.state === 'recording') stopRec(); else startRec(); };
+  $('sens').oninput = (e) => { sens = parseFloat(e.target.value); };
+  $('closeBtn').onclick = () => { $('sheet').hidden = true; $('resVid').pause(); };
+  $('shareBtn').onclick = async () => {
+    try { await navigator.share({ files: [resultFile], title: 'Thanos Snap Cam' }); } catch (_) { /* cancelled */ }
+  };
+  addEventListener('keydown', (e) => {
+    if ($('app').hidden || !$('sheet').hidden) return;
+    if (e.code === 'Space' || e.code === 'KeyS') { e.preventDefault(); snap(); }
+  });
+})();
+</script>
+</body>
+</html>
